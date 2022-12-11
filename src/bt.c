@@ -560,14 +560,18 @@ int set_port(int fd, int baud)
 		//tio.c_cflag &= ~(CBAUD | (CBAUD << IBSHIFT));
 		//tio.c_cflag |= BOTHER | (BOTHER << IBSHIFT);
 		baud_flag = baud_encode(baud);
+		if (baud_flag != (tcflag_t)~0) {
+			/* this standard baud rate is supported */
+			if (cfsetospeed(&tio, baud_flag) == -1)
+				return -1;
+			if (cfsetispeed(&tio, baud_flag) == -1)
+				return -1;
+		}
+
 		if (baud_flag == (tcflag_t)~0) { /* baud rate not found */
 			errno = EINVAL;
 			return -1;
 		}
-		if (cfsetospeed(&tio, baud_flag) == -1)
-			return -1;
-		if (cfsetispeed(&tio, baud_flag) == -1)
-			return -1;
 	}
 
 	tio.c_iflag = 0;
