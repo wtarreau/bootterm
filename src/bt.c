@@ -48,6 +48,9 @@
 #if defined(__FreeBSD__)
 #include <sys/sysctl.h>
 #endif
+#if defined(__APPLE__)
+#include <IOKit/serial/ioss.h>
+#endif
 
 #define MAXPORTS 100
 #define BUFSIZE 2048
@@ -536,7 +539,7 @@ tcflag_t baud_encode(int baud)
 int set_port(int fd, int baud)
 {
 	struct termios tio = { };
-	tcflag_t baud_flag;
+	tcflag_t baud_flag = 0;
 
 	// see man tty_ioctl
 	tcgetattr(fd, &tio);
@@ -567,17 +570,34 @@ int set_port(int fd, int baud)
 			if (cfsetispeed(&tio, baud_flag) == -1)
 				return -1;
 		}
-
-		if (baud_flag == (tcflag_t)~0) { /* baud rate not found */
+#ifndef __APPLE__
+		/* non-standard rates are set using IOSSIOSPEED on MacOS below */
+		else { /* baud rate not found */
 			errno = EINVAL;
 			return -1;
 		}
+#endif
 	}
 
 	tio.c_iflag = 0;
 	tio.c_oflag = 0;
 	tio.c_lflag = 0;
-	return tcsetattr(fd, TCSANOW, &tio);
+	if (tcsetattr(fd, TCSANOW, &tio) != 0)
+		return -1;
+
+#ifdef __APPLE__
+	/* Non-standard baud rate: IOSSIOSPEED must be used after tcsetattr()
+	 * since the latter applies the termios speed, which would reset it.
+	 * Note that it takes a speed_t, which is an unsigned long on MacOS.
+	 */
+	if (baud && baud_flag == (tcflag_t)~0) {
+		speed_t spd = baud;
+
+		if (ioctl(fd, IOSSIOSPEED, &spd) == -1)
+			return -1;
+	}
+#endif
+	return 0;
 }
 
 /* returns the currently configured baud rate for the port, or 0 if unknown */
