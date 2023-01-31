@@ -314,6 +314,7 @@ int currport = -1; // last one
 int quiet = 0;
 int baud = 115200;
 char xfer_name[PATH_MAX] = ""; // default file name for transfers (-x)
+int write_only_baud = 0;  // report this value if non-zero
 
 char cap_name[PATH_MAX];
 int cap_fd = -1; // -1 = no capture in progress
@@ -595,6 +596,8 @@ int set_port(int fd, int baud)
 
 		if (ioctl(fd, IOSSIOSPEED, &spd) == -1)
 			return -1;
+		/* keep a copy of it as we can't retrieve it */
+		write_only_baud = baud;
 	}
 #endif
 	return 0;
@@ -606,6 +609,13 @@ int get_baud_rate(int fd)
 	struct termios tio;
 	speed_t spd;
 	int idx;
+
+	/* We may have to report a copy of a previously set non-standard baud
+	 * rate on some platforms because there is no way to retrieve the
+	 * info from the OS (eg: macos).
+	 */
+	if (write_only_baud)
+		return write_only_baud;
 
 	tcgetattr(fd, &tio);
 	spd = cfgetospeed(&tio);
