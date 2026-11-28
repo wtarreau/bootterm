@@ -100,6 +100,7 @@ const char usage_msg[] =
 	"  -B           send a break sequence before starting the terminal\n"
 	"  -N           do not launch the terminal, just quit\n"
 	"  -L <mode>    new line mode: 0=CRLF, 1=LF only, 2=CR only (BT_PORT_CRLF)\n"
+	"  -x <file>    default file name for XMODEM/YMODEM transfers\n"
 	"\n"
 	"Ports are sorted in reverse registration order so that port 0 is the most\n"
 	"recently added one. A number may be set instead of the port. With no name nor\n"
@@ -309,7 +310,7 @@ int nbports = 0;
 int currport = -1; // last one
 int quiet = 0;
 int baud = 115200;
-char xfer_name[PATH_MAX] = ""; // default file name for transfers
+char xfer_name[PATH_MAX] = ""; // default file name for transfers (-x)
 
 char cap_name[PATH_MAX];
 int cap_fd = -1; // -1 = no capture in progress
@@ -3099,6 +3100,15 @@ int main(int argc, char **argv)
 			if (!arg)
 				die(1, "missing argument for -%c\n", opt);
 			crlf_mode = atoi(arg);
+			arg = NULL;
+			break;
+
+		case 'x':
+			if (!arg)
+				die(1, "missing argument for -%c\n", opt);
+			if (strlen(arg) >= sizeof(xfer_name))
+				die(1, "file name too long for -%c\n", opt);
+			strcpy(xfer_name, arg);
 			arg = NULL;
 			break;
 
