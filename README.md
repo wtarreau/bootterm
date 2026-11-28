@@ -11,6 +11,7 @@ BootTerm is a simple, reliable and powerful terminal designed to ease connection
 - can send a Break sequence and toggling RTS/DTR for various reset sequences, even on startup
 - fixed/timed captures to files (may be enabled at run time)
 - optionally time-stamped captures (relative/absolute dates)
+- XMODEM / YMODEM file transfers (send and receive)
 - reliable with proper error handling
 - single binary without annoying dependencies, builds out of the box
 - supports stdin/stdout to inject/download data
@@ -68,6 +69,9 @@ BootTerm supports several single-character commands after the escape character:
   B b        send break
   C c        enable / disable capture
   T t        enable / disable timestamps on terminal
+  X x        send a file using XMODEM (e.g. U-Boot's loadx)
+  Y y        send a file using YMODEM (e.g. U-Boot's loady)
+  G g        receive a file using XMODEM or YMODEM (auto-detected)
 Enter the escape character again after this menu to use these commands.
 ```
 
@@ -210,6 +214,24 @@ The current port status (name, speed, pins) is reported when pressing `p` after 
 A break sequence can be used to trigger the SysRq feature in Linux, or to reboot some boards. The break happens by pressing `b` after the escape key. E.g. `Ctrl-] b`. It is also possible to send a break sequence just before starting the terminal by passing `-B` on the command line. Combined with `-N`, it may be used to simply program a reset from a script (e.g. `bt -aqNB`).
 
 The DTR pin can be toggled by pressing `D` after the escape character, and the RTS pin can be toggled by pressing `R`. Both pins can be toggled together (for example to reset an ESP8266 in flashing mode) by pressing `F`.
+
+### Transferring files
+
+Files can be sent to the target using XMODEM or YMODEM, which are supported by most boot loaders (e.g. `loadx` and `loady` in U-Boot), many SoC boot ROMs, and by `rx`/`rb` from `lrzsz` on Linux. Files can also be received from the target (e.g. `sx`/`sb`).
+
+The command must first be started on the target so that it waits for the transfer, then the transfer is started in BootTerm by pressing `x` (XMODEM) or `y` (YMODEM) after the escape character to send a file, or `g` to receive one. XMODEM and YMODEM cannot be distinguished from the receiver's requests, so the protocol to use when sending is picked by the key, which conveniently matches U-Boot's command name. When receiving, the protocol is automatically detected. BootTerm then prompts for a file name, and the terminal is suspended during the whole transfer, showing the progress instead. Pressing `Ctrl-C` or the escape character aborts the transfer. Any error aborts the transfer and returns to the terminal.
+
+```
+=> loady
+## Ready for binary (ymodem) download to 0x82000000 at 115200 bps...
+C
+YMODEM send, file name [Image]: 
+YMODEM-1K send Image: 1572864/22665728 bytes (6%), 11.3 kB/s
+```
+
+The file name entered at the prompt is remembered and proposed again for the next transfer, where pressing Enter alone reuses it. An initial default name may be passed on the command line with `-x`, which is convenient when repeatedly reloading the same image (e.g. `bt -x ~/build/Image`). Entering an invalid name such as `.` simply aborts a send operation.
+
+The 1 KB block variant is used when the receiver supports CRC mode, with an automatic fallback to 128-byte blocks for receivers not supporting it. When receiving with XMODEM, the file is padded to a multiple of 128 bytes since the protocol doesn't transmit the file size. With YMODEM, the file size and name are known, so a directory may be entered instead of a file name, in which case the remote file name is used (an existing file is never overwritten in this case). When a file name is entered, it is overwritten. An incomplete file is removed.
 
 ### Capturing responses
 
