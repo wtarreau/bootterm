@@ -292,7 +292,7 @@ const struct {
 #ifdef B4000000
 	{ .b = 4000000, .f = B4000000 },
 #endif
-	{ .b = 0, .f = ~0 } // end
+	{ .b = 0, .f = (tcflag_t)~0 } // end
 };
 
 /* operating modes */
@@ -560,7 +560,7 @@ int set_port(int fd, int baud)
 		//tio.c_cflag &= ~(CBAUD | (CBAUD << IBSHIFT));
 		//tio.c_cflag |= BOTHER | (BOTHER << IBSHIFT);
 		baud_flag = baud_encode(baud);
-		if (baud_flag == ~0) { /* baud rate not found */
+		if (baud_flag == (tcflag_t)~0) { /* baud rate not found */
 			errno = EINVAL;
 			return -1;
 		}
