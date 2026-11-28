@@ -122,6 +122,9 @@ const char menu_str[] =
 	"  B b        send break\r\n"
 	"  C c        enable / disable capture\r\n"
 	"  T t        enable / disable timestamps on terminal\r\n"
+	"  X x        send a file using XMODEM (e.g. U-Boot's loadx)\r\n"
+	"  Y y        send a file using YMODEM (e.g. U-Boot's loady)\r\n"
+	"  G g        receive a file using XMODEM or YMODEM (auto-detected)\r\n"
 	"Enter the escape character again after this menu to use these commands.\r\n"
 	"";
 
@@ -306,6 +309,7 @@ int nbports = 0;
 int currport = -1; // last one
 int quiet = 0;
 int baud = 115200;
+char xfer_name[PATH_MAX] = ""; // default file name for transfers
 
 char cap_name[PATH_MAX];
 int cap_fd = -1; // -1 = no capture in progress
@@ -492,6 +496,16 @@ static int tcsetattr(int fd, int ignored __attribute((unused)), const struct ter
 static int tcsendbreak(int fd, int duration)
 {
 	return ioctl(fd, TCSBRK, duration);
+}
+
+static int tcdrain(int fd)
+{
+	return ioctl(fd, TCSBRK, 1);
+}
+
+static int tcflush(int fd, int queue)
+{
+	return ioctl(fd, TCFLSH, queue);
 }
 
 #else /* TCSETS2 not defined */
@@ -1762,6 +1776,876 @@ void show_port(int fd, char *resp, size_t size)
 	         (pins & TIOCM_RI)  ? "RI"  : "ri");
 }
 
+/*
+ * XMODEM / YMODEM file transfers.
+ *
+ * The receiver drives the transfer: it sends 'C' (CRC-16 mode) or NAK
+ * (checksum mode) until the sender starts. Each block is made of SOH (128
+ * bytes) or STX (1024 bytes), the block number, its complement, the data, and
+ * either an 8-bit sum or a CRC-16 (MSB first). Each block is acknowledged
+ * with ACK or NAK. EOT ends the file. CAN CAN aborts. YMODEM adds a block #0
+ * carrying "name\0size mtime" before the data, and an empty block #0 after
+ * the EOT to end the batch. All of this runs as a blocking, modal operation
+ * taking over the terminal, since the protocol is lock-step anyway.
+ */
+
+#define XM_SOH 0x01
+#define XM_STX 0x02
+#define XM_EOT 0x04
+#define XM_ACK 0x06
+#define XM_NAK 0x15
+#define XM_CAN 0x18
+#define XM_SUB 0x1A
+
+#define XM_RETRIES   10
+#define XM_TMO      -1     // timeout
+#define XM_USR      -2     // aborted by the user
+#define XM_IO       -3     // I/O error on the port
+#define XM_RCAN     -4     // cancelled by the remote side
+#define XM_FAIL     -5     // protocol failure, see err
+#define XM_FALLBACK -6     // first 1K block refused, retry with 128 bytes
+
+struct xm_ctx {
+	int port;              // serial port fd
+	int user;              // terminal fd watched for abort, or -1
+	int esc;               // escape char, also aborts
+	int ymodem;            // YMODEM framing
+	int crc;               // CRC-16 instead of checksum
+	int blksz;             // current block size (128 or 1024)
+	int sending;           // direction, for status only
+	const char *name;      // file name, for status only
+	const char *msg;       // status message replacing counters if set
+	long long done;        // bytes transferred
+	long long total;       // total bytes, <0 if unknown
+	unsigned int retries;  // retransmitted or rejected blocks
+	char err[160];         // error message on failure
+	struct timeval start;  // start of data transfer (unset before)
+	struct timeval last_upd; // last status update
+	int status_len;        // length of the last status line
+	int rpos, rlen;        // read position and length in rbuf
+	unsigned char rbuf[1100];
+};
+
+/* CRC-16/XMODEM: poly 0x1021, init 0, no reflection */
+static unsigned int xm_crc16(const unsigned char *p, int len)
+{
+	unsigned int crc = 0;
+	int i;
+
+	while (len--) {
+		crc ^= (unsigned int)*p++ << 8;
+		for (i = 0; i < 8; i++)
+			crc = (crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1;
+	}
+	return crc & 0xffff;
+}
+
+static unsigned int xm_sum8(const unsigned char *p, int len)
+{
+	unsigned int sum = 0;
+
+	while (len--)
+		sum += *p++;
+	return sum & 0xff;
+}
+
+/* (re-)draw the status line, at most every 200ms unless <force> is set. The
+ * line is padded with spaces to cover a longer previous one.
+ */
+static void xm_status(struct xm_ctx *x, int force)
+{
+	char line[512];
+	struct timeval now, el;
+	double sec;
+	int len, pad;
+
+	gettimeofday(&now, NULL);
+	if (!force && tv_isset(x->last_upd) &&
+	    tv_isbefore(now, tv_add(x->last_upd, tv_set(0, 200000))))
+		return;
+	x->last_upd = now;
+
+	len = snprintf(line, sizeof(line), "\r%s%s%s %s %s: ",
+		       x->ymodem ? "YMODEM" : "XMODEM",
+		       x->blksz == 1024 ? "-1K" : "",
+		       x->crc ? "" : " (checksum)",
+		       x->sending ? "send" : "receive",
+		       x->name ? x->name : "");
+
+	if (x->msg)
+		len += snprintf(line + len, sizeof(line) - len, "%s", x->msg);
+	else {
+		len += snprintf(line + len, sizeof(line) - len, "%lld", x->done);
+		if (x->total >= 0)
+			len += snprintf(line + len, sizeof(line) - len, "/%lld bytes (%d%%)",
+					x->total, x->total ? (int)(x->done * 100 / x->total) : 100);
+		else
+			len += snprintf(line + len, sizeof(line) - len, " bytes");
+
+		if (tv_isset(x->start)) {
+			el = tv_diff(x->start, now);
+			sec = el.tv_sec + el.tv_usec / 1000000.0;
+			if (sec > 0)
+				len += snprintf(line + len, sizeof(line) - len, ", %.1f kB/s",
+						x->done / sec / 1000.0);
+		}
+		if (x->retries)
+			len += snprintf(line + len, sizeof(line) - len, ", %u retries", x->retries);
+	}
+
+	if (len > (int)sizeof(line) - 1)
+		len = sizeof(line) - 1;
+
+	pad = x->status_len - len;
+	x->status_len = len;
+	while (pad > 0 && len < (int)sizeof(line) - 1) {
+		line[len++] = ' ';
+		pad--;
+	}
+	if (write(1, line, len) < 0) {
+		/* nothing we can do */
+	}
+}
+
+/* returns the next byte from the port, waiting at most <ms> milliseconds,
+ * otherwise XM_TMO, XM_USR if the user pressed Ctrl-C, CAN or the escape
+ * character, or XM_IO on port error.
+ */
+static int xm_getc(struct xm_ctx *x, int ms)
+{
+	struct timeval now, end, tv;
+	unsigned char c;
+	fd_set rfds;
+	ssize_t ret;
+	int maxfd;
+
+	if (x->rpos < x->rlen)
+		return x->rbuf[x->rpos++];
+
+	gettimeofday(&now, NULL);
+	end = tv_add(now, tv_set(ms / 1000, (ms % 1000) * 1000));
+	maxfd = (x->user > x->port) ? x->user : x->port;
+
+	while (1) {
+		gettimeofday(&now, NULL);
+		if (!tv_isbefore(now, end))
+			return XM_TMO;
+		tv = tv_diff(now, end);
+
+		FD_ZERO(&rfds);
+		FD_SET(x->port, &rfds);
+		if (x->user >= 0)
+			FD_SET(x->user, &rfds);
+
+		ret = select(maxfd + 1, &rfds, NULL, NULL, &tv);
+		if (ret < 0) {
+			if (errno == EINTR)
+				continue;
+			return XM_IO;
+		}
+		if (ret == 0)
+			continue;
+
+		if (x->user >= 0 && FD_ISSET(x->user, &rfds)) {
+			ret = read(x->user, &c, 1);
+			if (ret <= 0 || c == 0x03 || c == XM_CAN || c == x->esc)
+				return XM_USR;
+		}
+
+		if (FD_ISSET(x->port, &rfds)) {
+			ret = read(x->port, x->rbuf, sizeof(x->rbuf));
+			if (ret > 0) {
+				x->rlen = ret;
+				x->rpos = 1;
+				return x->rbuf[0];
+			}
+			if (ret == 0 || (errno != EAGAIN && errno != EINTR))
+				return XM_IO;
+		}
+	}
+}
+
+/* writes <len> bytes to the port (which is non-blocking) and waits for them
+ * to be sent. Returns 0 or XM_IO.
+ */
+static int xm_write(struct xm_ctx *x, const void *buf, int len)
+{
+	const unsigned char *p = buf;
+	struct timeval tv;
+	fd_set wfds;
+	ssize_t ret;
+
+	while (len > 0) {
+		ret = write(x->port, p, len);
+		if (ret > 0) {
+			p += ret;
+			len -= ret;
+			continue;
+		}
+		if (ret < 0 && errno != EAGAIN && errno != EINTR)
+			return XM_IO;
+
+		FD_ZERO(&wfds);
+		FD_SET(x->port, &wfds);
+		tv = tv_set(5, 0);
+		ret = select(x->port + 1, NULL, &wfds, NULL, &tv);
+		if (ret == 0 || (ret < 0 && errno != EINTR))
+			return XM_IO;
+	}
+	/* make sure timeouts start once the data have left */
+	tcdrain(x->port);
+	return 0;
+}
+
+static int xm_putc(struct xm_ctx *x, int c)
+{
+	unsigned char b = c;
+
+	return xm_write(x, &b, 1);
+}
+
+/* tell the other side to stop */
+static void xm_cancel(struct xm_ctx *x)
+{
+	static const unsigned char can[] = { XM_CAN, XM_CAN, XM_CAN, XM_CAN, XM_CAN };
+
+	xm_write(x, can, sizeof(can));
+}
+
+/* waits for the line to remain silent for 1 second, discarding input */
+static int xm_purge(struct xm_ctx *x)
+{
+	int c;
+
+	x->rpos = x->rlen = 0;
+	while ((c = xm_getc(x, 1000)) >= 0)
+		;
+	return (c == XM_TMO) ? 0 : c;
+}
+
+/* called after receiving one CAN: a second one within 1s means cancel. */
+static int xm_check_can(struct xm_ctx *x)
+{
+	int c = xm_getc(x, 1000);
+
+	return (c == XM_CAN) ? XM_RCAN : (c == XM_USR || c == XM_IO) ? c : 0;
+}
+
+/* fills x->err from an error code if not already set */
+static int xm_error(struct xm_ctx *x, int code)
+{
+	if (!*x->err) {
+		switch (code) {
+		case XM_TMO:  snprintf(x->err, sizeof(x->err), "timeout"); break;
+		case XM_USR:  snprintf(x->err, sizeof(x->err), "aborted by user"); break;
+		case XM_IO:   snprintf(x->err, sizeof(x->err), "I/O error on port: %s", strerror(errno)); break;
+		case XM_RCAN: snprintf(x->err, sizeof(x->err), "cancelled by remote side"); break;
+		default:      snprintf(x->err, sizeof(x->err), "protocol error"); break;
+		}
+	}
+	if (code == XM_USR || code == XM_FAIL || code == XM_TMO)
+		xm_cancel(x);
+	return code;
+}
+
+/* waits up to <ms> for a receiver's 'C' or NAK and sets x->crc accordingly.
+ * Returns 0 or an error.
+ */
+static int xm_wait_start(struct xm_ctx *x, int ms)
+{
+	struct timeval now, end;
+	int c;
+
+	gettimeofday(&now, NULL);
+	end = tv_add(now, tv_set(ms / 1000, (ms % 1000) * 1000));
+	while (1) {
+		gettimeofday(&now, NULL);
+		if (!tv_isbefore(now, end))
+			return XM_TMO;
+		c = xm_getc(x, 1000);
+		if (c == 'C') {
+			x->crc = 1;
+			return 0;
+		}
+		if (c == XM_NAK) {
+			x->crc = 0;
+			return 0;
+		}
+		if (c == XM_CAN && (c = xm_check_can(x)) < 0)
+			return c;
+		if (c == XM_USR || c == XM_IO)
+			return c;
+		/* timeouts and other chars are ignored */
+	}
+}
+
+/* sends block <blk> of <len> bytes (128 or 1024) and waits for its ACK. When
+ * <first> is set, a 1024-byte block refused 3 times returns XM_FALLBACK so
+ * that the caller switches to 128-byte blocks. 'C' is treated as a NAK since
+ * a receiver which didn't understand the block is still in its start phase.
+ */
+static int xm_send_block(struct xm_ctx *x, int blk, const unsigned char *data, int len, int first)
+{
+	unsigned char frame[3 + 1024 + 2];
+	unsigned int chk;
+	int flen, tries, c, tmo;
+
+	frame[0] = (len == 1024) ? XM_STX : XM_SOH;
+	frame[1] = blk;
+	frame[2] = 255 - blk;
+	memcpy(frame + 3, data, len);
+	flen = 3 + len;
+	if (x->crc) {
+		chk = xm_crc16(data, len);
+		frame[flen++] = chk >> 8;
+		frame[flen++] = chk;
+	} else
+		frame[flen++] = xm_sum8(data, len);
+
+	for (tries = 0; tries < XM_RETRIES; tries++) {
+		if (tries) {
+			x->retries++;
+			xm_status(x, 0);
+		}
+		if (first && len == 1024 && tries >= 3)
+			return XM_FALLBACK;
+
+		if ((c = xm_write(x, frame, flen)) < 0)
+			return c;
+
+		tmo = 10000;
+		while (1) {
+			c = xm_getc(x, tmo);
+			if (c == XM_ACK)
+				return 0;
+			if (c == XM_NAK || c == 'C' || c == XM_TMO)
+				break;
+			if (c == XM_CAN && (c = xm_check_can(x)) < 0)
+				return c;
+			if (c == XM_USR || c == XM_IO)
+				return c;
+			/* garbage, possibly a corrupted ACK: if nothing valid
+			 * follows shortly, resend. The receiver will ACK a
+			 * duplicate.
+			 */
+			tmo = 1000;
+		}
+	}
+	snprintf(x->err, sizeof(x->err), "too many retries on block %d", blk);
+	return XM_FAIL;
+}
+
+/* sends file <fd> of <size> bytes using XMODEM, or YMODEM if x->ymodem is
+ * set, in which case <name> and <mtime> are announced. Returns 0 on success,
+ * otherwise <0 with x->err set.
+ */
+static int xm_send(struct xm_ctx *x, int fd, const char *name, long long size, long long mtime)
+{
+	unsigned char buf[1024];
+	long long pos = 0;
+	int first = 1;
+	int blk = 1;
+	int ret, len, tries;
+	ssize_t n;
+
+	x->sending = 1;
+	x->total = size;
+	x->blksz = 128;
+	x->crc = 1;
+	x->msg = "waiting for receiver (Ctrl-C to abort)...";
+	xm_status(x, 1);
+
+	if ((ret = xm_wait_start(x, 60000)) < 0)
+		return xm_error(x, ret);
+
+	if (x->ymodem) {
+		const char *base = strrchr(name, '/');
+		int nlen;
+
+		base = base ? base + 1 : name;
+		if (!x->crc) {
+			snprintf(x->err, sizeof(x->err), "receiver requested checksum mode, not supported by YMODEM");
+			return xm_error(x, XM_FAIL);
+		}
+		memset(buf, 0, sizeof(buf));
+		nlen = snprintf((char *)buf, 900, "%s", base);
+		if (nlen >= 900)
+			nlen = 899;
+		len = snprintf((char *)buf + nlen + 1, sizeof(buf) - nlen - 1, "%lld %llo", size, mtime);
+		len += nlen + 2;
+		x->blksz = (len > 128) ? 1024 : 128;
+		if ((ret = xm_send_block(x, 0, buf, x->blksz, 0)) < 0)
+			return xm_error(x, ret);
+		/* the receiver now sends 'C' again to start the data */
+		if ((ret = xm_wait_start(x, 10000)) < 0)
+			return xm_error(x, ret);
+	}
+
+	x->blksz = x->crc ? 1024 : 128;
+	x->msg = NULL;
+	gettimeofday(&x->start, NULL);
+	xm_status(x, 1);
+
+	while (1) {
+		n = pread(fd, buf, x->blksz, pos);
+		if (n < 0) {
+			snprintf(x->err, sizeof(x->err), "read error: %s", strerror(errno));
+			return xm_error(x, XM_FAIL);
+		}
+		if (n == 0)
+			break;
+
+		/* use a short block for a short end, it saves padding */
+		len = (n <= 128) ? 128 : x->blksz;
+		memset(buf + n, XM_SUB, len - n);
+
+		ret = xm_send_block(x, blk, buf, len, first);
+		if (ret == XM_FALLBACK) {
+			x->blksz = 128;
+			continue;
+		}
+		if (ret < 0)
+			return xm_error(x, ret);
+
+		pos += n;
+		blk = (blk + 1) & 0xff;
+		first = 0;
+		x->done = pos;
+		xm_status(x, 0);
+	}
+
+	/* end of file */
+	for (tries = 0; ; tries++) {
+		if (tries >= XM_RETRIES) {
+			snprintf(x->err, sizeof(x->err), "EOT not acknowledged");
+			return xm_error(x, XM_FAIL);
+		}
+		if ((ret = xm_putc(x, XM_EOT)) < 0)
+			return xm_error(x, ret);
+		ret = xm_getc(x, 10000);
+		if (ret == XM_ACK)
+			break;
+		if (ret == XM_CAN && (ret = xm_check_can(x)) < 0)
+			return xm_error(x, ret);
+		if (ret == XM_USR || ret == XM_IO)
+			return xm_error(x, ret);
+	}
+
+	if (x->ymodem) {
+		/* end of batch: empty block 0. The file is complete at this
+		 * point, so failures here are not reported.
+		 */
+		memset(buf, 0, 128);
+		if (xm_wait_start(x, 10000) == 0)
+			xm_send_block(x, 0, buf, 128, 0);
+	}
+	xm_status(x, 1);
+	return 0;
+}
+
+/* reads the rest of a block whose header byte <hdr> was already received.
+ * Returns 0 if valid with *blk and *len set, 1 if invalid, <0 on error.
+ */
+static int xm_read_block(struct xm_ctx *x, int hdr, int *blk, unsigned char *data, int *len)
+{
+	unsigned char head[2];
+	unsigned int chk;
+	int i, c, n;
+
+	n = (hdr == XM_STX) ? 1024 : 128;
+	for (i = 0; i < 2; i++) {
+		if ((c = xm_getc(x, 1000)) < 0)
+			return (c == XM_TMO) ? 1 : c;
+		head[i] = c;
+	}
+	for (i = 0; i < n; i++) {
+		if ((c = xm_getc(x, 1000)) < 0)
+			return (c == XM_TMO) ? 1 : c;
+		data[i] = c;
+	}
+	if ((c = xm_getc(x, 1000)) < 0)
+		return (c == XM_TMO) ? 1 : c;
+	chk = c;
+	if (x->crc) {
+		if ((c = xm_getc(x, 1000)) < 0)
+			return (c == XM_TMO) ? 1 : c;
+		chk = (chk << 8) | c;
+		if (chk != xm_crc16(data, n))
+			return 1;
+	} else if (chk != xm_sum8(data, n))
+		return 1;
+
+	if ((head[0] ^ head[1]) != 0xff)
+		return 1;
+
+	*blk = head[0];
+	*len = n;
+	return 0;
+}
+
+/* opens the output file. <path> is used as-is, unless it's a directory, in
+ * which case the YMODEM name <rname> is appended to it. The file is created
+ * or truncated when named by the user, but never overwritten when the name
+ * comes from the remote side. Returns the fd or -1 with x->err set.
+ */
+static int xm_open_output(struct xm_ctx *x, const char *path, const char *rname, char *out, size_t outsz)
+{
+	struct stat st;
+	const char *base;
+	int flags = O_WRONLY | O_CREAT | O_TRUNC;
+	int fd;
+
+	if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+		if (!rname) {
+			snprintf(x->err, sizeof(x->err), "XMODEM doesn't provide a file name, please specify one");
+			return -1;
+		}
+		base = strrchr(rname, '/');
+		base = base ? base + 1 : rname;
+		if (!*base || strcmp(base, ".") == 0 || strcmp(base, "..") == 0) {
+			snprintf(x->err, sizeof(x->err), "invalid remote file name '%s'", rname);
+			return -1;
+		}
+		if ((size_t)snprintf(out, outsz, "%s/%s", path, base) >= outsz) {
+			snprintf(x->err, sizeof(x->err), "file name too long");
+			return -1;
+		}
+		flags = O_WRONLY | O_CREAT | O_EXCL;
+	} else
+		snprintf(out, outsz, "%s", path);
+
+	fd = open(out, flags, 0644);
+	if (fd < 0)
+		snprintf(x->err, sizeof(x->err), "cannot create '%s': %s", out, strerror(errno));
+	return fd;
+}
+
+/* receives a file into <path> (a file or a directory for YMODEM), detecting
+ * XMODEM vs YMODEM from the first block. The resulting file name is stored
+ * into <out>. Returns 0 on success, otherwise <0 with x->err set; incomplete
+ * files are removed.
+ */
+static int xm_recv(struct xm_ctx *x, const char *path, char *out, size_t outsz)
+{
+	unsigned char data[1024];
+	int fd = -1;
+	int got_first = 0;
+	int expected = 1;
+	int errors = 0;
+	int tries, ret, c, blk, len, wlen;
+
+	*out = 0;
+	x->sending = 0;
+	x->total = -1;
+	x->blksz = 128;
+	x->msg = "waiting for sender (Ctrl-C to abort)...";
+	xm_status(x, 1);
+
+	/* start phase: 'C' for 30s, then NAK for 30s */
+	for (tries = 0; ; tries++) {
+		if (tries >= 20) {
+			snprintf(x->err, sizeof(x->err), "no sender detected");
+			ret = XM_FAIL;
+			goto fail;
+		}
+		x->crc = (tries < 10);
+		if ((ret = xm_putc(x, x->crc ? 'C' : XM_NAK)) < 0)
+			goto fail;
+		c = xm_getc(x, 3000);
+		if (c == XM_SOH || c == XM_STX)
+			break;
+		if (c == XM_CAN && (c = xm_check_can(x)) < 0) {
+			ret = c;
+			goto fail;
+		}
+		if (c == XM_USR || c == XM_IO) {
+			ret = c;
+			goto fail;
+		}
+	}
+
+	/* <c> holds the header of the next block */
+	while (1) {
+		if (c == XM_EOT && got_first) {
+			if ((ret = xm_putc(x, XM_ACK)) < 0)
+				goto fail;
+			break;
+		}
+		else if (c == XM_SOH || c == XM_STX) {
+			x->blksz = (c == XM_STX) ? 1024 : 128;
+			ret = xm_read_block(x, c, &blk, data, &len);
+			if (ret < 0)
+				goto fail;
+			if (ret > 0)
+				goto bad_block;
+
+			if (!got_first) {
+				if (blk == 0 && x->crc) {
+					/* YMODEM header: "name\0size ..." */
+					data[len - 1] = 0;
+					if (!data[0]) {
+						xm_putc(x, XM_ACK);
+						snprintf(x->err, sizeof(x->err), "sender has no file to send");
+						ret = XM_FAIL;
+						goto fail;
+					}
+					x->ymodem = 1;
+					c = strlen((char *)data);
+					if (c + 1 < len && data[c + 1])
+						x->total = strtoll((char *)data + c + 1, NULL, 10);
+					if ((fd = xm_open_output(x, path, (char *)data, out, outsz)) < 0) {
+						ret = XM_FAIL;
+						goto fail;
+					}
+					x->name = out;
+					got_first = 1;
+					expected = 1;
+					if ((ret = xm_putc(x, XM_ACK)) < 0 || (ret = xm_putc(x, 'C')) < 0)
+						goto fail;
+					x->msg = NULL;
+					gettimeofday(&x->start, NULL);
+					xm_status(x, 1);
+					goto next;
+				}
+				else if (blk == 1) {
+					if ((fd = xm_open_output(x, path, NULL, out, outsz)) < 0) {
+						ret = XM_FAIL;
+						goto fail;
+					}
+					x->name = out;
+					got_first = 1;
+					x->msg = NULL;
+					gettimeofday(&x->start, NULL);
+				}
+				else {
+					snprintf(x->err, sizeof(x->err), "unexpected first block %d", blk);
+					ret = XM_FAIL;
+					goto fail;
+				}
+			}
+
+			if (blk == expected) {
+				wlen = len;
+				if (x->total >= 0 && x->done + wlen > x->total)
+					wlen = x->total - x->done;
+				if (wlen > 0 && write(fd, data, wlen) != wlen) {
+					snprintf(x->err, sizeof(x->err), "write error: %s", strerror(errno));
+					ret = XM_FAIL;
+					goto fail;
+				}
+				x->done += wlen;
+				expected = (expected + 1) & 0xff;
+				errors = 0;
+				if ((ret = xm_putc(x, XM_ACK)) < 0)
+					goto fail;
+				xm_status(x, 0);
+			}
+			else if (blk == ((expected - 1) & 0xff)) {
+				/* our ACK was lost, the sender repeats */
+				x->retries++;
+				if ((ret = xm_putc(x, XM_ACK)) < 0)
+					goto fail;
+				/* lost ACK on YMODEM header: it also waits for 'C' */
+				if (x->ymodem && blk == 0 && (ret = xm_putc(x, 'C')) < 0)
+					goto fail;
+			}
+			else {
+				snprintf(x->err, sizeof(x->err), "block sequence error (got %d, expected %d)", blk, expected);
+				ret = XM_FAIL;
+				goto fail;
+			}
+			goto next;
+		}
+		else if (c == XM_CAN) {
+			if ((ret = xm_check_can(x)) < 0)
+				goto fail;
+			goto bad_block;
+		}
+		else if (c == XM_USR || c == XM_IO) {
+			ret = c;
+			goto fail;
+		}
+		/* timeout or garbage */
+	bad_block:
+		x->retries++;
+		if (++errors >= XM_RETRIES) {
+			snprintf(x->err, sizeof(x->err), "too many errors");
+			ret = XM_FAIL;
+			goto fail;
+		}
+		xm_status(x, 0);
+		if ((ret = xm_purge(x)) < 0)
+			goto fail;
+		/* still in the start phase, the sender expects 'C' */
+		if ((ret = xm_putc(x, (!got_first && x->crc) ? 'C' : XM_NAK)) < 0)
+			goto fail;
+	next:
+		c = xm_getc(x, 10000);
+	}
+
+	if (x->ymodem) {
+		/* end of batch: request the next header which must be empty */
+		for (tries = 0; tries < 3; tries++) {
+			if (xm_putc(x, 'C') < 0)
+				break;
+			c = xm_getc(x, 5000);
+			if (c == XM_EOT) {
+				/* our ACK was lost */
+				xm_putc(x, XM_ACK);
+				continue;
+			}
+			if (c != XM_SOH && c != XM_STX)
+				continue;
+			if (xm_read_block(x, c, &blk, data, &len) != 0 || blk != 0) {
+				xm_purge(x);
+				continue;
+			}
+			if (data[0]) {
+				/* more files: we only take one */
+				xm_cancel(x);
+				snprintf(x->err, sizeof(x->err), "only the first file of the batch was received");
+			} else
+				xm_putc(x, XM_ACK);
+			break;
+		}
+	}
+
+	if (x->total < 0)
+		x->total = x->done;
+	close(fd);
+	xm_status(x, 1);
+	return 0;
+
+ fail:
+	if (fd >= 0) {
+		close(fd);
+		unlink(out);
+	}
+	return xm_error(x, ret);
+}
+
+/* writes the whole buffer to fd, waiting up to 2s for each chunk */
+static void buf_flush(int fd, struct buffer *buf)
+{
+	struct timeval tv;
+	fd_set wfds;
+
+	while (buf->len && buf->data >= 0) {
+		FD_ZERO(&wfds);
+		FD_SET(fd, &wfds);
+		tv = tv_set(2, 0);
+		if (select(fd + 1, NULL, &wfds, NULL, &tv) <= 0)
+			break;
+		buf_to_fd(fd, buf);
+	}
+}
+
+/* reads a line from the terminal in canonical mode (but without signals) into
+ * <out>. Returns 1 on success, 0 if aborted (Ctrl-C, Ctrl-D, error). Trailing
+ * white spaces are trimmed.
+ */
+static int prompt_line(const char *prompt, char *out, size_t size, const struct termios *orig)
+{
+	struct termios tio, raw;
+	ssize_t len;
+	int ok = 0;
+
+	if (tcgetattr(0, &raw) != 0)
+		return 0;
+	tio = *orig;
+	tio.c_lflag &= ~ISIG;
+	tio.c_lflag |= ICANON | ECHO;
+	if (tcsetattr(0, TCSANOW, &tio) != 0)
+		return 0;
+
+	if (write(1, prompt, strlen(prompt)) >= 0) {
+		len = read(0, out, size - 1);
+		if (len > 0) {
+			out[len] = 0;
+			if (!strchr(out, '\n'))
+				tcflush(0, TCIFLUSH); // line too long, drop the rest
+			while (len > 0 && isspace((unsigned char)out[len - 1]))
+				out[--len] = 0;
+			ok = !strchr(out, 0x03);
+		}
+		else if (write(1, "\n", 1) < 0) {
+			/* Ctrl-D: move to next line */
+		}
+	}
+	tcsetattr(0, TCSANOW, &raw);
+	return ok;
+}
+
+/* handles the escape commands 'x', 'y' (send) and 'g' (receive): prompts for
+ * a file name and runs the transfer. <orig> are the terminal's original
+ * settings used for the prompt.
+ */
+static void file_transfer(int fd, int cmd, const struct termios *orig)
+{
+	struct xm_ctx x = { .port = fd, .user = 0, .esc = escape,
+			    .start = tv_unset(), .last_upd = tv_unset() };
+	char prompt[PATH_MAX + 100];
+	char line[PATH_MAX];
+	char path[PATH_MAX];
+	char res[PATH_MAX + 200];
+	char out[PATH_MAX];
+	const char *home;
+	struct stat st;
+	int ret, file;
+
+	cmd = tolower(cmd);
+	snprintf(prompt, sizeof(prompt), "\r\n%s file name%s%s%s: ",
+		 cmd == 'x' ? "XMODEM send," : cmd == 'y' ? "YMODEM send," : "Receive (XMODEM/YMODEM) to",
+		 *xfer_name ? " [" : "", xfer_name, *xfer_name ? "]" : "");
+
+	if (!prompt_line(prompt, line, sizeof(line), orig) || (!*line && !*xfer_name)) {
+		if (write(1, "Aborted.\r\n", 10) < 0) { }
+		return;
+	}
+	if (!*line)
+		strcpy(line, xfer_name);
+
+	/* expand "~/" */
+	home = getenv("HOME");
+	if (line[0] == '~' && line[1] == '/' && home)
+		snprintf(path, sizeof(path), "%s%s", home, line + 1);
+	else
+		snprintf(path, sizeof(path), "%s", line);
+
+	if (cmd == 'g') {
+		/* drop stale input. When sending, a pending 'C' or NAK is
+		 * useful since it indicates the receiver is ready.
+		 */
+		tcflush(fd, TCIFLUSH);
+		strcpy(xfer_name, line);
+		x.name = line;
+		ret = xm_recv(&x, path, out, sizeof(out));
+	}
+	else {
+		file = open(path, O_RDONLY);
+		if (file < 0 || fstat(file, &st) != 0 || !S_ISREG(st.st_mode)) {
+			snprintf(res, sizeof(res), "Cannot send '%s': %s\r\n", path,
+				 (file >= 0 && fstat(file, &st) == 0) ? "not a regular file" : strerror(errno));
+			if (file >= 0)
+				close(file);
+			if (write(1, res, strlen(res)) < 0) { }
+			return;
+		}
+		strcpy(xfer_name, line);
+		x.ymodem = (cmd == 'y');
+		x.name = line;
+		ret = xm_send(&x, file, path, st.st_size, st.st_mtime);
+		close(file);
+	}
+
+	if (ret == 0)
+		snprintf(res, sizeof(res), "\r\nTransfer complete%s%s.\r\n",
+			 *x.err ? ": " : "", x.err);
+	else
+		snprintf(res, sizeof(res), "\r\nTransfer failed: %s.\r\n", x.err);
+	if (write(1, res, strlen(res)) < 0) { }
+}
+
 /* Bidirectional forwarding between stdin/stdout and fd. We take a great care
  * of making sure stdin and stdout are both a terminal before switching to raw
  * mode, in which case they are assumed to be the same. Otherwise they are used
@@ -1971,6 +2855,32 @@ void forward(int fd)
 					in_esc = 0;
 					b_skip(&user_ibuf, 1);
 				}
+			}
+			else if (c == 'x' || c == 'X' || c == 'y' || c == 'Y' ||
+				 c == 'g' || c == 'G') {
+				/* file transfer: this is a modal operation. First
+				 * flush everything pending in both directions so
+				 * that the user sees the target's last output and
+				 * the target gets the last typed command (e.g.
+				 * "loady").
+				 */
+				in_esc = 0;
+				b_skip(&user_ibuf, user_ibuf.len); // drop typeahead
+				while (port_ibuf.len && user_obuf.data >= 0) {
+					xfer_port_to_user(&port_ibuf, &user_obuf, chr_min, chr_max, &in_utf8);
+					buf_flush(1, &user_obuf);
+				}
+				buf_flush(1, &user_obuf);
+				buf_flush(fd, &port_obuf);
+
+				if (stdio_is_term)
+					file_transfer(fd, c, &tio_bck);
+				else
+					b_puts(&user_obuf, "\r\nFile transfers require a terminal.\r\n", 38, 0);
+
+				/* the target's output restarts on a new line */
+				line_state = LS_SL;
+				in_utf8 = 0;
 			}
 			else if (c == escape) {
 				/* two escape chars cause one to be sent */
